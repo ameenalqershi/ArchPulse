@@ -252,6 +252,68 @@ public sealed class AggregatedBoundaryPlannerTests
     }
 
     [Fact]
+    public void EmptyPolicyReceiptDoesNotClaimZeroViolationsOrSuccessfulEvaluation()
+    {
+        var graph = MakeGraph(2);
+        var absent = AggregatedBoundaryPlanner.Plan(graph, "inside");
+        var empty = AggregatedBoundaryPlanner.Plan(graph, "inside",
+            Array.Empty<ArchitectureFinding>());
+
+        foreach (var plan in new[] { absent, empty })
+        {
+            var bundle = Assert.Single(plan.Bundles);
+            Assert.Equal("NotEvaluated", bundle.PolicyEvidenceStatus);
+            Assert.Null(bundle.ViolationEdgeCount);
+            Assert.Null(bundle.BlockingViolationEdgeCount);
+            Assert.Null(bundle.WaivedEdgeCount);
+            Assert.Null(bundle.UnknownPolicyEdgeCount);
+            Assert.Null(plan.UnscopedPolicyFindingsCount);
+            Assert.Null(plan.UnscopedBlockerFindingsCount);
+            Assert.Equal("AuthorizationNotEvaluated", plan.AccessStatus);
+            Assert.Equal(2, plan.TotalBoundaryEdges);
+        }
+
+        var realReceipt = AggregatedBoundaryPlanner.Plan(graph, "inside",
+            [Finding(graph.Edges[1])]);
+        Assert.Equal("CallerSuppliedFindingsUnverified",
+            Assert.Single(realReceipt.Bundles).PolicyEvidenceStatus);
+        Assert.Equal(1, Assert.Single(realReceipt.Bundles).BlockingViolationEdgeCount);
+    }
+
+    [Fact]
+    public void NodeAndPolicyFindingBudgetsFailClosedWithoutSilentlyTruncating()
+    {
+        var graph = MakeGraph(3); // root, two projects, six endpoints = nine nodes
+        Assert.Equal(9, graph.Nodes.Count);
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside", maxScanNodes: 8));
+        var key = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside",
+            maxScanNodes: 9).Bundles).Key;
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.WitnessesPage(graph, "inside", key,
+                maxScanNodes: 8));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside", maxScanNodes: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            AggregatedBoundaryPlanner.WitnessesPage(graph, "inside", key,
+                maxScanNodes: AggregatedBoundaryPlanner.MaxScanNodes + 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside", maxPolicyFindings: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside",
+                maxPolicyFindings: AggregatedBoundaryPlanner.MaxPolicyFindings + 1));
+
+        var findings = graph.Edges.Select(Finding).ToArray();
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside", findings,
+                maxPolicyFindings: 2));
+        var accepted = AggregatedBoundaryPlanner.Plan(graph, "inside", findings,
+            maxPolicyFindings: 3);
+        Assert.Equal(3, Assert.Single(accepted.Bundles).BlockingViolationEdgeCount);
+    }
+
+    [Fact]
     public void RevisionAndGroupIdentityPreventCrossScopeWitnessReuse()
     {
         var graph = MakeGraph(3);
