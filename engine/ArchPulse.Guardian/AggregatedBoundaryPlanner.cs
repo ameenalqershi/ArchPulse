@@ -130,12 +130,31 @@ public static class AggregatedBoundaryPlanner
             if (!inside.Add(id)) continue;
             foreach (var child in children[id]) pending.Push(child);
         }
+        // Reuse nearest-project ownership across sibling witnesses instead of
+        // walking deep canonical parent chains independently for every edge.
+        // GraphSnapshotStore.Validate has already rejected canonical cycles.
+        var externalProjects = new Dictionary<string, string>(StringComparer.Ordinal);
         string ExternalScope(string id)
         {
-            var current = nodes[id];
-            while (current.Kind != GraphNodeKind.Project && current.ParentSymbolId is not null)
-                current = nodes[current.ParentSymbolId];
-            return current.SymbolId;
+            if (externalProjects.TryGetValue(id, out var resolved))
+                return resolved;
+            var path = new List<string>();
+            string cursor = id;
+            while (!externalProjects.TryGetValue(cursor, out resolved))
+            {
+                var node = nodes[cursor];
+                if (node.Kind == GraphNodeKind.Project || node.ParentSymbolId is null)
+                {
+                    resolved = cursor;
+                    externalProjects[cursor] = resolved;
+                    break;
+                }
+                path.Add(cursor);
+                cursor = node.ParentSymbolId;
+            }
+            foreach (var symbol in path)
+                externalProjects.Add(symbol, resolved);
+            return resolved;
         }
         var result = new List<BoundaryWitness>();
         var groupKeys = new HashSet<AggregatedBoundaryKey>();
