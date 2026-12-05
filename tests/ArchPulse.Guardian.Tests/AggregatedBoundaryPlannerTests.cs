@@ -361,7 +361,7 @@ public sealed class AggregatedBoundaryPlannerTests
         Assert.True(first.HasMore);
         Assert.Equal(100, first.Witnesses.Count);
         Assert.All(first.Witnesses, edge =>
-            Assert.StartsWith("cross:", edge.EdgeId, StringComparison.Ordinal));
+            Assert.StartsWith("cross:", edge.EdgeId));
     }
 
     [Fact]
