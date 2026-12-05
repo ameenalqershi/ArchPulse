@@ -314,6 +314,57 @@ public sealed class AggregatedBoundaryPlannerTests
     }
 
     [Fact]
+    public void DeepCanonicalOwnersAreGroupedByNearestExternalProject()
+    {
+        var evidence = new SourceEvidence("r1", "Deep.cs", 4, 1, EvidenceKind.Static);
+        var nodes = new List<GraphNode>
+        {
+            new("root", GraphNodeKind.Solution, "Root", null, evidence),
+            new("inside", GraphNodeKind.Project, "Inside", "root", evidence),
+            new("outside-a", GraphNodeKind.Project, "Outside A", "root", evidence),
+            new("outside-b", GraphNodeKind.Project, "Outside B", "root", evidence)
+        };
+        string parent = "outside-a";
+        for (int i = 0; i < 2048; i++)
+        {
+            var id = $"ancestor:{i:D4}";
+            nodes.Add(new GraphNode(id, GraphNodeKind.Method, id, parent, evidence));
+            parent = id;
+        }
+
+        var edges = new List<GraphEdge>();
+        for (int i = 0; i < 300; i++)
+        {
+            var id = $"leaf:{i:D4}";
+            nodes.Add(new GraphNode(id, GraphNodeKind.Method, id, parent, evidence));
+            edges.Add(new GraphEdge($"cross:{i:D4}", "inside", id, "Calls", evidence));
+        }
+        edges.Add(new GraphEdge("incoming", "outside-b", "inside", "Calls", evidence));
+        var graph = new GraphSnapshot("Demo", "r1", nodes, edges, []);
+        var plan = AggregatedBoundaryPlanner.Plan(graph, "inside",
+            maxScanNodes: nodes.Count);
+
+        Assert.Equal(301, plan.TotalBoundaryEdges);
+        Assert.Equal(2, plan.Bundles.Count);
+        var outbound = Assert.Single(plan.Bundles.Where(x =>
+            x.Key.Direction == "Outbound" &&
+            x.Key.ExternalScopeSymbolId == "outside-a"));
+        Assert.Equal(300, outbound.SourceEdgeCount);
+        Assert.Equal(300, outbound.EvidenceCounts.Single(x =>
+            x.Kind == EvidenceKind.Static).Count);
+        Assert.Equal(1, Assert.Single(plan.Bundles.Where(x =>
+            x.Key.Direction == "Inbound" &&
+            x.Key.ExternalScopeSymbolId == "outside-b")).SourceEdgeCount);
+
+        var first = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside",
+            outbound.Key, pageSize: 100, maxScanNodes: nodes.Count);
+        Assert.True(first.HasMore);
+        Assert.Equal(100, first.Witnesses.Count);
+        Assert.All(first.Witnesses, edge =>
+            Assert.StartsWith("cross:", edge.EdgeId, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void RevisionAndGroupIdentityPreventCrossScopeWitnessReuse()
     {
         var graph = MakeGraph(3);
