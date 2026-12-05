@@ -347,25 +347,25 @@ public sealed class AggregatedBoundaryPlannerTests
 
         Assert.Equal(301, plan.TotalBoundaryEdges);
         Assert.Equal(2, plan.Bundles.Count);
-        var outbound = Assert.Single(plan.Bundles.Where(x =>
+        var outbound = Assert.Single(plan.Bundles, x =>
             x.Key.Direction == "Outbound" &&
-            x.Key.ExternalScopeSymbolId == "outside-a"));
+            x.Key.ExternalScopeSymbolId == "outside-a");
         Assert.Equal(300, outbound.SourceEdgeCount);
         Assert.Equal(300, outbound.EvidenceCounts.Single(x =>
             x.Kind == EvidenceKind.Static).Count);
-        var inbound = Assert.Single(plan.Bundles.Where(x =>
+        var inbound = Assert.Single(plan.Bundles, x =>
             x.Key.Direction == "Inbound" &&
-            x.Key.ExternalScopeSymbolId == "outside-b"));
+            x.Key.ExternalScopeSymbolId == "outside-b");
         Assert.Equal(1, inbound.SourceEdgeCount);
 
         // A receipt attached to only one bundle must not make another bundle
         // appear evaluated or risk-free merely because the caller supplied a list.
         var withOneFinding = AggregatedBoundaryPlanner.Plan(graph, "inside",
             [Finding(edges[0])], maxScanNodes: nodes.Count);
-        Assert.Equal(1, Assert.Single(withOneFinding.Bundles.Where(x =>
-            x.Key.Direction == "Outbound")).BlockingViolationEdgeCount);
-        var unevaluatedInbound = Assert.Single(withOneFinding.Bundles.Where(x =>
-            x.Key.Direction == "Inbound"));
+        Assert.Equal(1, Assert.Single(withOneFinding.Bundles, x =>
+            x.Key.Direction == "Outbound").BlockingViolationEdgeCount);
+        var unevaluatedInbound = Assert.Single(withOneFinding.Bundles, x =>
+            x.Key.Direction == "Inbound");
         Assert.Equal("NotEvaluated", unevaluatedInbound.PolicyEvidenceStatus);
         Assert.Null(unevaluatedInbound.BlockingViolationEdgeCount);
         Assert.Null(unevaluatedInbound.ViolationEdgeCount);
