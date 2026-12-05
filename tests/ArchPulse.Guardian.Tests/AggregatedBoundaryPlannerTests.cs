@@ -304,7 +304,7 @@ public sealed class AggregatedBoundaryPlannerTests
             AggregatedBoundaryPlanner.Plan(graph, "inside",
                 maxPolicyFindings: AggregatedBoundaryPlanner.MaxPolicyFindings + 1));
 
-        var findings = graph.Edges.Select(Finding).ToArray();
+        var findings = graph.Edges.Select(e => Finding(e)).ToArray();
         Assert.Throws<InvalidOperationException>(() =>
             AggregatedBoundaryPlanner.Plan(graph, "inside", findings,
                 maxPolicyFindings: 2));
