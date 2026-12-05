@@ -150,7 +150,7 @@ public static class AggregatedBoundaryPlanner
                     break;
                 }
                 path.Add(cursor);
-                cursor = node.ParentSymbolId;
+                cursor = node.ParentSymbolId!;
             }
             foreach (var symbol in path)
                 externalProjects.Add(symbol, resolved);
