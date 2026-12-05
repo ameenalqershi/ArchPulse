@@ -11,15 +11,24 @@ namespace ArchPulse.Guardian;
 public static class AggregatedBoundaryPlanner
 {
     public const int MaxScanEdges = 100_000;
+    public const int MaxScanNodes = 250_000;
+    public const int MaxPolicyFindings = 200_000;
     public const int MaxGroups = 500;
     public const int MaxPageSize = 100;
     public const int WitnessPreviewSize = 20;
     public const string AccessStatus = "AuthorizationNotEvaluated";
 
     public static AggregatedBoundaryPlan Plan(GraphSnapshot graph, string scopeSymbolId,
-        IReadOnlyCollection<ArchitectureFinding>? findings = null, int maxScanEdges = MaxScanEdges)
+        IReadOnlyCollection<ArchitectureFinding>? findings = null, int maxScanEdges = MaxScanEdges,
+        int maxScanNodes = MaxScanNodes, int maxPolicyFindings = MaxPolicyFindings)
     {
-        var boundaries = Index(graph, scopeSymbolId, maxScanEdges);
+        if (maxPolicyFindings is < 1 or > MaxPolicyFindings)
+            throw new ArgumentOutOfRangeException(nameof(maxPolicyFindings));
+        if (findings is not null && findings.Count > maxPolicyFindings)
+            throw new InvalidOperationException("Boundary policy finding budget exceeded.");
+        var boundaries = Index(graph, scopeSymbolId, maxScanEdges, maxScanNodes);
+        // An empty caller-supplied collection is not evidence that any policy was evaluated.
+        bool hasPolicyEvidence = findings is { Count: > 0 };
         var policy = ValidateFindings(graph, findings);
         var grouped = boundaries.GroupBy(w => w.Key)
             .OrderBy(g => g.Key.Direction, StringComparer.Ordinal)
@@ -35,25 +44,25 @@ public static class AggregatedBoundaryPlanner
                     .ToArray();
                 return new AggregatedBoundaryEdge(
                     g.Key, entries.Length, evidenceCounts,
-                    findings is null ? "NotEvaluated" : "CallerSuppliedFindingsUnverified",
-                    findings is null ? null : withFindings.Count(x =>
-                        x.Findings.Any(f => f.Outcome == RuleOutcome.Violation)),
-                    findings is null ? null : withFindings.Count(x =>
+                    hasPolicyEvidence ? "CallerSuppliedFindingsUnverified" : "NotEvaluated",
+                    hasPolicyEvidence ? withFindings.Count(x =>
+                        x.Findings.Any(f => f.Outcome == RuleOutcome.Violation)) : null,
+                    hasPolicyEvidence ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Violation &&
-                            f.Severity == RuleSeverity.Blocker)),
-                    findings is null ? null : withFindings.Count(x =>
-                        x.Findings.Any(f => f.Outcome == RuleOutcome.Waived)),
-                    findings is null ? null : withFindings.Count(x =>
-                        x.Findings.Any(f => f.Outcome == RuleOutcome.Unknown)),
+                            f.Severity == RuleSeverity.Blocker)) : null,
+                    hasPolicyEvidence ? withFindings.Count(x =>
+                        x.Findings.Any(f => f.Outcome == RuleOutcome.Waived)) : null,
+                    hasPolicyEvidence ? withFindings.Count(x =>
+                        x.Findings.Any(f => f.Outcome == RuleOutcome.Unknown)) : null,
                     entries.Take(WitnessPreviewSize).Select(w => w.Edge.EdgeId).ToArray(),
                     entries.Length > WitnessPreviewSize);
             }).ToArray();
         return new AggregatedBoundaryPlan(AggregatedBoundaryPlan.ContractSchema,
             graph.Project, graph.Revision, scopeSymbolId, AccessStatus,
             maxScanEdges, boundaries.Count, grouped,
-            findings is null ? null : findings.Count(f => f.EdgeId is null),
-            findings is null ? null : findings.Count(f =>
-                f.EdgeId is null && f.Severity == RuleSeverity.Blocker),
+            hasPolicyEvidence ? findings!.Count(f => f.EdgeId is null) : null,
+            hasPolicyEvidence ? findings!.Count(f =>
+                f.EdgeId is null && f.Severity == RuleSeverity.Blocker) : null,
             "NoAuthenticatedPolicyCoverageOrTenantPermissions");
     }
 
@@ -63,14 +72,15 @@ public static class AggregatedBoundaryPlanner
     /// </summary>
     public static AggregatedBoundaryWitnessPage WitnessesPage(
         GraphSnapshot graph, string scopeSymbolId, AggregatedBoundaryKey key,
-        int pageSize = 50, string? afterEdgeId = null, int maxScanEdges = MaxScanEdges)
+        int pageSize = 50, string? afterEdgeId = null, int maxScanEdges = MaxScanEdges,
+        int maxScanNodes = MaxScanNodes)
     {
         if (pageSize is < 1 or > MaxPageSize)
             throw new ArgumentOutOfRangeException(nameof(pageSize));
         if (afterEdgeId is not null &&
             (string.IsNullOrWhiteSpace(afterEdgeId) || afterEdgeId.Length > 2048))
             throw new ArgumentException("Invalid local boundary witness cursor.", nameof(afterEdgeId));
-        var entries = Index(graph, scopeSymbolId, maxScanEdges)
+        var entries = Index(graph, scopeSymbolId, maxScanEdges, maxScanNodes)
             .Where(w => w.Key == key).OrderBy(w => w.Edge.EdgeId, StringComparer.Ordinal).ToArray();
         if (entries.Length == 0)
             throw new KeyNotFoundException("Boundary bundle not found at this revision.");
@@ -93,13 +103,17 @@ public static class AggregatedBoundaryPlanner
     }
 
     private static List<BoundaryWitness> Index(
-        GraphSnapshot graph, string scopeSymbolId, int maxScanEdges)
+        GraphSnapshot graph, string scopeSymbolId, int maxScanEdges, int maxScanNodes)
     {
         ArgumentNullException.ThrowIfNull(graph);
         if (string.IsNullOrWhiteSpace(scopeSymbolId) || scopeSymbolId.Length > 2048)
             throw new ArgumentException("Exact bounded canonical scope required.", nameof(scopeSymbolId));
         if (maxScanEdges is < 1 or > MaxScanEdges)
             throw new ArgumentOutOfRangeException(nameof(maxScanEdges));
+        if (maxScanNodes is < 1 or > MaxScanNodes)
+            throw new ArgumentOutOfRangeException(nameof(maxScanNodes));
+        if (graph.Nodes is null || graph.Nodes.Count > maxScanNodes)
+            throw new InvalidOperationException("Boundary node scan budget exceeded.");
         if (graph.Edges is null || graph.Edges.Count > maxScanEdges)
             throw new InvalidOperationException("Boundary scan budget exceeded.");
         GraphSnapshotStore.Validate(graph);
