@@ -39,20 +39,23 @@ public static class AggregatedBoundaryPlanner
                 var entries = g.OrderBy(w => w.Edge.EdgeId, StringComparer.Ordinal).ToArray();
                 var withFindings = entries.Select(w => (w.Edge.EdgeId,
                     Findings: policy.GetValueOrDefault(w.Edge.EdgeId) ?? [])).ToArray();
+                // A receipt for another bundle, or only an unscoped finding,
+                // cannot establish even the unverified violation counts here.
+                bool groupHasFindings = withFindings.Any(x => x.Findings.Length > 0);
                 var evidenceCounts = Enum.GetValues<EvidenceKind>().Select(kind =>
                     new GraphEvidenceModeCount(kind, entries.Count(w => w.Edge.Evidence.Kind == kind)))
                     .ToArray();
                 return new AggregatedBoundaryEdge(
                     g.Key, entries.Length, evidenceCounts,
-                    hasPolicyEvidence ? "CallerSuppliedFindingsUnverified" : "NotEvaluated",
-                    hasPolicyEvidence ? withFindings.Count(x =>
+                    groupHasFindings ? "CallerSuppliedFindingsUnverified" : "NotEvaluated",
+                    groupHasFindings ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Violation)) : null,
-                    hasPolicyEvidence ? withFindings.Count(x =>
+                    groupHasFindings ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Violation &&
                             f.Severity == RuleSeverity.Blocker)) : null,
-                    hasPolicyEvidence ? withFindings.Count(x =>
+                    groupHasFindings ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Waived)) : null,
-                    hasPolicyEvidence ? withFindings.Count(x =>
+                    groupHasFindings ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Unknown)) : null,
                     entries.Take(WitnessPreviewSize).Select(w => w.Edge.EdgeId).ToArray(),
                     entries.Length > WitnessPreviewSize);
