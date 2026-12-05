@@ -130,6 +130,10 @@ public static class AggregatedBoundaryPlanner
             bool from = inside.Contains(edge.FromSymbolId);
             bool to = inside.Contains(edge.ToSymbolId);
             if (from == to) continue;
+            // A returned witness ID must also be usable as the next page cursor.
+            // Fail the entire projection rather than publishing a page that cannot resume.
+            if (edge.EdgeId.Length > 2048)
+                throw new InvalidOperationException("Boundary witness ID exceeds local cursor budget.");
             string externalId = from ? edge.ToSymbolId : edge.FromSymbolId;
             var key = new AggregatedBoundaryKey(from ? "Outbound" : "Inbound",
                 edge.Relation, ExternalScope(externalId));
@@ -148,15 +152,24 @@ public static class AggregatedBoundaryPlanner
         var edges = graph.Edges.ToDictionary(e => e.EdgeId, StringComparer.Ordinal);
         foreach (var f in findings)
         {
-            if (f is null)
-                throw new ArgumentException("Null policy finding is not allowed.", nameof(findings));
-            if (f.EdgeId is null) continue; // No edge-specific claim; do not fabricate one.
+            if (f is null || string.IsNullOrWhiteSpace(f.RuleId) ||
+                string.IsNullOrWhiteSpace(f.RuleVersion) || !Enum.IsDefined(f.Severity) ||
+                !Enum.IsDefined(f.Outcome))
+                throw new ArgumentException("Policy finding fields are invalid.", nameof(findings));
+            if (f.EdgeId is null)
+            {
+                // A global/unevaluated policy finding has no source-edge identity.
+                // A partially populated witness must not evade the exact-edge check.
+                if (f.FromSymbolId is not null || f.ToSymbolId is not null ||
+                    f.Evidence is not null)
+                    throw new ArgumentException("Unscoped policy finding has source-edge fields.",
+                        nameof(findings));
+                continue;
+            }
             if (!edges.TryGetValue(f.EdgeId, out var source) ||
                 f.FromSymbolId != source.FromSymbolId ||
                 f.ToSymbolId != source.ToSymbolId ||
-                f.Evidence != source.Evidence ||
-                string.IsNullOrWhiteSpace(f.RuleId) || string.IsNullOrWhiteSpace(f.RuleVersion) ||
-                !Enum.IsDefined(f.Severity) || !Enum.IsDefined(f.Outcome))
+                f.Evidence != source.Evidence)
                 throw new ArgumentException("Policy finding does not bind to an exact source edge.",
                     nameof(findings));
         }
