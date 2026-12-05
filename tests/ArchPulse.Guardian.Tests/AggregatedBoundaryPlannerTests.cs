@@ -195,6 +195,63 @@ public sealed class AggregatedBoundaryPlannerTests
     }
 
     [Fact]
+    public void UnscopedPolicyFindingsCannotSmuggleInvalidMetadataOrPartialEdgeIdentity()
+    {
+        var graph = MakeGraph(1);
+        var unresolved = new ArchitectureFinding("MISSING-PROJECT", "v1",
+            RuleSeverity.Blocker, RuleOutcome.NotEvaluated,
+            null, null, null, null, "Project is not indexed.");
+        var projection = AggregatedBoundaryPlanner.Plan(graph, "inside", [unresolved]);
+        Assert.Equal(1, projection.UnscopedPolicyFindingsCount);
+        Assert.Equal(1, projection.UnscopedBlockerFindingsCount);
+
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { RuleId = "" }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { RuleVersion = " " }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { Severity = (RuleSeverity)999 }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { Outcome = (RuleOutcome)999 }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { FromSymbolId = "in:0000" }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { ToSymbolId = "out:0000" }]));
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph,
+            "inside", [unresolved with { Evidence = graph.Edges[0].Evidence }]));
+    }
+
+    [Fact]
+    public void OversizedSourceEdgeIdFailsBeforeCreatingAnUnusableWitnessCursor()
+    {
+        var graph = MakeGraph(2);
+        var key = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside").Bundles).Key;
+        var oversized = graph with
+        {
+            Edges = graph.Edges.Select((e, i) =>
+                i == 0 ? e with { EdgeId = new string('x', 2049) } : e).ToArray()
+        };
+
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.Plan(oversized, "inside"));
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.WitnessesPage(oversized, "inside", key, pageSize: 1));
+
+        // The exact limit is accepted and its returned cursor is usable.
+        var atLimit = graph with
+        {
+            Edges = graph.Edges.Select((e, i) =>
+                i == 0 ? e with { EdgeId = new string('x', 2048) } : e).ToArray()
+        };
+        var limitedKey = Assert.Single(AggregatedBoundaryPlanner.Plan(atLimit, "inside").Bundles).Key;
+        var page = AggregatedBoundaryPlanner.WitnessesPage(atLimit, "inside", limitedKey, 1);
+        Assert.True(page.HasMore);
+        Assert.Equal(new string('x', 2048), page.NextAfterEdgeId);
+        Assert.Single(AggregatedBoundaryPlanner.WitnessesPage(atLimit, "inside",
+            limitedKey, 1, page.NextAfterEdgeId).Witnesses);
+    }
+
+    [Fact]
     public void RevisionAndGroupIdentityPreventCrossScopeWitnessReuse()
     {
         var graph = MakeGraph(3);
