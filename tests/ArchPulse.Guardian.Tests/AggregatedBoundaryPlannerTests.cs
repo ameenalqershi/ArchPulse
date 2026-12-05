@@ -241,12 +241,12 @@ public sealed class AggregatedBoundaryPlannerTests
         var atLimit = graph with
         {
             Edges = graph.Edges.Select((e, i) =>
-                i == 0 ? e with { EdgeId = new string('x', 2048) } : e).ToArray()
+                i == 0 ? e with { EdgeId = new string('a', 2048) } : e).ToArray()
         };
         var limitedKey = Assert.Single(AggregatedBoundaryPlanner.Plan(atLimit, "inside").Bundles).Key;
         var page = AggregatedBoundaryPlanner.WitnessesPage(atLimit, "inside", limitedKey, 1);
         Assert.True(page.HasMore);
-        Assert.Equal(new string('x', 2048), page.NextAfterEdgeId);
+        Assert.Equal(new string('a', 2048), page.NextAfterEdgeId);
         Assert.Single(AggregatedBoundaryPlanner.WitnessesPage(atLimit, "inside",
             limitedKey, 1, page.NextAfterEdgeId).Witnesses);
     }
