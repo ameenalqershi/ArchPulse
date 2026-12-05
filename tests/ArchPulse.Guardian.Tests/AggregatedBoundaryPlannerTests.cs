@@ -178,7 +178,8 @@ public sealed class AggregatedBoundaryPlannerTests
         var unresolved = AggregatedBoundaryPlanner.Plan(graph, "project:Inside", unevaluated);
         Assert.Equal(1, unresolved.UnscopedPolicyFindingsCount);
         Assert.Equal(1, unresolved.UnscopedBlockerFindingsCount);
-        Assert.Equal(0, Assert.Single(unresolved.Bundles).BlockingViolationEdgeCount);
+        Assert.Equal("NotEvaluated", Assert.Single(unresolved.Bundles).PolicyEvidenceStatus);
+        Assert.Null(Assert.Single(unresolved.Bundles).BlockingViolationEdgeCount);
     }
 
     [Fact]
@@ -352,9 +353,22 @@ public sealed class AggregatedBoundaryPlannerTests
         Assert.Equal(300, outbound.SourceEdgeCount);
         Assert.Equal(300, outbound.EvidenceCounts.Single(x =>
             x.Kind == EvidenceKind.Static).Count);
-        Assert.Equal(1, Assert.Single(plan.Bundles.Where(x =>
+        var inbound = Assert.Single(plan.Bundles.Where(x =>
             x.Key.Direction == "Inbound" &&
-            x.Key.ExternalScopeSymbolId == "outside-b")).SourceEdgeCount);
+            x.Key.ExternalScopeSymbolId == "outside-b"));
+        Assert.Equal(1, inbound.SourceEdgeCount);
+
+        // A receipt attached to only one bundle must not make another bundle
+        // appear evaluated or risk-free merely because the caller supplied a list.
+        var withOneFinding = AggregatedBoundaryPlanner.Plan(graph, "inside",
+            [Finding(edges[0])], maxScanNodes: nodes.Count);
+        Assert.Equal(1, Assert.Single(withOneFinding.Bundles.Where(x =>
+            x.Key.Direction == "Outbound")).BlockingViolationEdgeCount);
+        var unevaluatedInbound = Assert.Single(withOneFinding.Bundles.Where(x =>
+            x.Key.Direction == "Inbound"));
+        Assert.Equal("NotEvaluated", unevaluatedInbound.PolicyEvidenceStatus);
+        Assert.Null(unevaluatedInbound.BlockingViolationEdgeCount);
+        Assert.Null(unevaluatedInbound.ViolationEdgeCount);
 
         var first = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside",
             outbound.Key, pageSize: 100, maxScanNodes: nodes.Count);
