@@ -569,4 +569,300 @@ public sealed class AggregatedBoundaryPlannerTests
             AggregatedBoundaryPlanner.WitnessesPage(revised, "inside",
                 first.Key, 1, "call:0002")); // cursor no longer exists in this revision
     }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(19, 7)]
+    [InlineData(20, 20)]
+    [InlineData(21, 20)]
+    [InlineData(100, 100)]
+    [InlineData(101, 100)]
+    [InlineData(250, 37)]
+    public void EveryPageReconstructsExactSourceEdgesWithoutLossOrDuplicates(int count, int size)
+    {
+        var original = MakeGraph(count);
+        var graph = original with
+        {
+            Nodes = original.Nodes.Reverse().ToArray(),
+            Edges = original.Edges.Reverse().ToArray()
+        };
+        var plan = AggregatedBoundaryPlanner.Plan(graph, "inside");
+        var bundle = Assert.Single(plan.Bundles);
+        var expected = original.Edges.OrderBy(e => e.EdgeId, StringComparer.Ordinal).ToArray();
+        Assert.Equal(expected.Length, plan.TotalBoundaryEdges);
+        Assert.Equal(expected.Take(20).Select(e => e.EdgeId), bundle.PreviewWitnessEdgeIds);
+        Assert.Equal(count > 20, bundle.HasMoreWitnesses);
+
+        var actual = new List<GraphEdge>();
+        string? cursor = null;
+        int pages = (count + size - 1) / size;
+        for (int i = 0; i < pages; i++)
+        {
+            var page = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside", bundle.Key,
+                size, cursor);
+            Assert.Equal(AggregatedBoundaryWitnessPage.ContractSchema, page.Schema);
+            Assert.Equal(graph.Project, page.Project);
+            Assert.Equal(graph.Revision, page.Revision);
+            Assert.Equal("inside", page.ScopeSymbolId);
+            Assert.Equal(bundle.Key, page.Key);
+            Assert.Equal("AuthorizationNotEvaluated", page.AccessStatus);
+            Assert.Equal(count, page.TotalWitnesses);
+            Assert.Equal(expected.Skip(i * size).Take(size), page.Witnesses);
+            Assert.Equal(i < pages - 1, page.HasMore);
+            if (page.HasMore)
+                Assert.Equal(page.Witnesses[^1].EdgeId, page.NextAfterEdgeId);
+            else
+                Assert.Null(page.NextAfterEdgeId);
+            actual.AddRange(page.Witnesses);
+            cursor = page.NextAfterEdgeId;
+        }
+        Assert.Equal(expected, actual.ToArray());
+        Assert.Null(cursor);
+
+        var exhausted = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside", bundle.Key,
+            size, expected[^1].EdgeId);
+        Assert.Empty(exhausted.Witnesses);
+        Assert.False(exhausted.HasMore);
+        Assert.Null(exhausted.NextAfterEdgeId);
+        Assert.Equal(count, exhausted.TotalWitnesses);
+    }
+
+    [Fact]
+    public void AllEvidenceModesRemainDistinctAndInputPermutationDoesNotChangeProjection()
+    {
+        var modes = Enum.GetValues<EvidenceKind>();
+        var graph = MakeGraph(modes.Length);
+        var edges = graph.Edges.Select((edge, i) =>
+            edge with { Evidence = edge.Evidence with { Kind = modes[i] } }).ToArray();
+        graph = graph with { Edges = edges };
+        var findings = new[]
+        {
+            Finding(edges[0], RuleOutcome.Violation, RuleSeverity.Warning),
+            Finding(edges[0], RuleOutcome.Violation, RuleSeverity.Error),
+            Finding(edges[1], RuleOutcome.Violation, RuleSeverity.Blocker),
+            Finding(edges[1], RuleOutcome.Unknown),
+            Finding(edges[1], RuleOutcome.Waived)
+        };
+        var first = AggregatedBoundaryPlanner.Plan(graph, "inside", findings);
+        var second = AggregatedBoundaryPlanner.Plan(graph with
+        {
+            Nodes = graph.Nodes.Reverse().ToArray(),
+            Edges = edges.Reverse().ToArray()
+        }, "inside", findings.Reverse().ToArray());
+        var bundle = Assert.Single(first.Bundles);
+        var reversed = Assert.Single(second.Bundles);
+        Assert.Equal(modes.Length, bundle.SourceEdgeCount);
+        Assert.Equal(modes.Length, bundle.EvidenceCounts.Count);
+        Assert.All(bundle.EvidenceCounts, c => Assert.Equal(1, c.Count));
+        Assert.Equal(modes, bundle.EvidenceCounts.Select(c => c.Kind).ToArray());
+        Assert.Equal(2, bundle.EdgesWithCallerFindingsCount);
+        Assert.Equal(modes.Length - 2, bundle.EdgesWithoutCallerFindingsCount);
+        Assert.Equal(2, bundle.ViolationEdgeCount);
+        Assert.Equal(1, bundle.BlockingViolationEdgeCount);
+        Assert.Equal(1, bundle.UnknownPolicyEdgeCount);
+        Assert.Equal(1, bundle.WaivedEdgeCount);
+        // Compare the wire representation because record collection properties
+        // have reference equality rather than structural equality.
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(first),
+            System.Text.Json.JsonSerializer.Serialize(second));
+        Assert.Equal(bundle.PreviewWitnessEdgeIds.ToArray(), reversed.PreviewWitnessEdgeIds.ToArray());
+    }
+
+    [Fact]
+    public void RootScopeAndEmptyGraphDoNotInventCrossingEdgesOrPolicyCoverage()
+    {
+        var graph = MakeGraph(2);
+        var root = AggregatedBoundaryPlanner.Plan(graph, "root", [Finding(graph.Edges[0])]);
+        Assert.Equal(0, root.TotalBoundaryEdges);
+        Assert.Empty(root.Bundles);
+        Assert.Equal("AuthorizationNotEvaluated", root.AccessStatus);
+        var empty = AggregatedBoundaryPlanner.Plan(graph with { Edges = [] }, "inside");
+        Assert.Equal(0, empty.TotalBoundaryEdges);
+        Assert.Empty(empty.Bundles);
+        Assert.Null(empty.UnscopedPolicyFindingsCount);
+        Assert.Null(empty.UnscopedBlockerFindingsCount);
+        Assert.Throws<KeyNotFoundException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+            graph, "root", new AggregatedBoundaryKey("Outbound", "Calls", "outside")));
+    }
+
+    [Fact]
+    public void ExternalRootFallbackAndNestedProjectOwnershipHaveSeparateStableKeys()
+    {
+        var graph = MakeGraph(1);
+        var e = graph.Edges[0].Evidence;
+        graph = graph with
+        {
+            Nodes = graph.Nodes.Concat(new[]
+            {
+                new GraphNode("foreign-root", GraphNodeKind.Solution, "Other", null, e),
+                new GraphNode("foreign-method", GraphNodeKind.Method, "Foreign", "foreign-root", e),
+                new GraphNode("nested", GraphNodeKind.Project, "Nested", "outside", e),
+                new GraphNode("nested-method", GraphNodeKind.Method, "Nested method", "nested", e)
+            }).ToArray(),
+            Edges = graph.Edges.Concat(new[]
+            {
+                new GraphEdge("fallback", "in:0000", "foreign-method", "Calls", e),
+                new GraphEdge("nested-call", "in:0000", "nested-method", "Calls", e),
+                new GraphEdge("reverse", "foreign-method", "in:0000", "Calls", e),
+                new GraphEdge("case-relation", "in:0000", "out:0000", "calls", e)
+            }).Reverse().ToArray()
+        };
+        var plan = AggregatedBoundaryPlanner.Plan(graph, "inside");
+        Assert.Equal(5, plan.TotalBoundaryEdges);
+        Assert.Equal(new[]
+        {
+            new AggregatedBoundaryKey("Inbound", "Calls", "foreign-root"),
+            new AggregatedBoundaryKey("Outbound", "Calls", "foreign-root"),
+            new AggregatedBoundaryKey("Outbound", "Calls", "nested"),
+            new AggregatedBoundaryKey("Outbound", "Calls", "outside"),
+            new AggregatedBoundaryKey("Outbound", "calls", "outside")
+        }, plan.Bundles.Select(b => b.Key).ToArray());
+        Assert.All(plan.Bundles, b => Assert.Equal(1, b.SourceEdgeCount));
+        Assert.Equal("fallback", Assert.Single(plan.Bundles[1].PreviewWitnessEdgeIds));
+        Assert.Equal("nested-call", Assert.Single(plan.Bundles[2].PreviewWitnessEdgeIds));
+        Assert.Throws<KeyNotFoundException>(() => AggregatedBoundaryPlanner.Plan(graph, "Inside"));
+    }
+
+    [Fact]
+    public void ExactGroupLimitIsAcceptedAndOverflowAlsoRejectsWitnessReads()
+    {
+        var graph = MakeGraph(1);
+        var source = graph.Edges[0];
+        var edges = Enumerable.Range(0, AggregatedBoundaryPlanner.MaxGroups)
+            .Select(i => source with { EdgeId = $"edge:{i:D3}", Relation = $"relation:{i:D3}" })
+            .ToArray();
+        var limited = graph with { Edges = edges };
+        var plan = AggregatedBoundaryPlanner.Plan(limited, "inside");
+        Assert.Equal(AggregatedBoundaryPlanner.MaxGroups, plan.Bundles.Count);
+        Assert.Equal(AggregatedBoundaryPlanner.MaxGroups, plan.TotalBoundaryEdges);
+        Assert.All(plan.Bundles, b => Assert.Equal(1, b.SourceEdgeCount));
+        var key = plan.Bundles[0].Key;
+        var page = AggregatedBoundaryPlanner.WitnessesPage(limited, "inside", key);
+        Assert.Equal(edges[0], Assert.Single(page.Witnesses));
+        var overflow = limited with
+        {
+            Edges = edges.Append(source with { EdgeId = "overflow", Relation = "overflow" }).ToArray()
+        };
+        Assert.Throws<InvalidOperationException>(() => AggregatedBoundaryPlanner.Plan(overflow, "inside"));
+        Assert.Throws<InvalidOperationException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+            overflow, "inside", key));
+    }
+
+    [Theory]
+    [InlineData("duplicate-node")]
+    [InlineData("duplicate-edge")]
+    [InlineData("orphan-parent")]
+    [InlineData("orphan-edge")]
+    [InlineData("invalid-kind")]
+    [InlineData("wrong-revision")]
+    [InlineData("negative-location")]
+    [InlineData("empty-relation")]
+    public void CorruptSnapshotsRejectBothProjectionAndWitnessRequests(string corruption)
+    {
+        var graph = MakeGraph(2);
+        var key = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside").Bundles).Key;
+        var node = graph.Nodes[0];
+        var edge = graph.Edges[0];
+        var corrupt = corruption switch
+        {
+            "duplicate-node" => graph with { Nodes = graph.Nodes.Append(node).ToArray() },
+            "duplicate-edge" => graph with { Edges = graph.Edges.Append(edge).ToArray() },
+            "orphan-parent" => graph with
+            {
+                Nodes = graph.Nodes.Skip(1).Prepend(node with { ParentSymbolId = "missing" }).ToArray()
+            },
+            "orphan-edge" => graph with
+            {
+                Edges = graph.Edges.Skip(1).Prepend(edge with { ToSymbolId = "missing" }).ToArray()
+            },
+            "invalid-kind" => graph with
+            {
+                Edges = graph.Edges.Skip(1).Prepend(edge with
+                {
+                    Evidence = edge.Evidence with { Kind = (EvidenceKind)999 }
+                }).ToArray()
+            },
+            "wrong-revision" => graph with { Revision = "wrong" },
+            "negative-location" => graph with
+            {
+                Edges = graph.Edges.Skip(1).Prepend(edge with
+                {
+                    Evidence = edge.Evidence with { Line = -1 }
+                }).ToArray()
+            },
+            "empty-relation" => graph with
+            {
+                Edges = graph.Edges.Skip(1).Prepend(edge with { Relation = "" }).ToArray()
+            },
+            _ => throw new ArgumentOutOfRangeException(nameof(corruption))
+        };
+        Assert.Throws<InvalidDataException>(() => AggregatedBoundaryPlanner.Plan(corrupt, "inside"));
+        Assert.Throws<InvalidDataException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+            corrupt, "inside", key));
+    }
+
+    [Theory]
+    [InlineData("id")]
+    [InlineData("from")]
+    [InlineData("to")]
+    [InlineData("evidence")]
+    [InlineData("rule")]
+    [InlineData("version")]
+    [InlineData("severity")]
+    [InlineData("outcome")]
+    [InlineData("null")]
+    public void ASingleMalformedFindingRejectsTheEntireProjection(string corruption)
+    {
+        var graph = MakeGraph(2);
+        var good = Finding(graph.Edges[0]);
+        var bad = Finding(graph.Edges[1]);
+        var malformed = corruption switch
+        {
+            "id" => bad with { EdgeId = "unknown" },
+            "from" => bad with { FromSymbolId = graph.Edges[0].FromSymbolId },
+            "to" => bad with { ToSymbolId = graph.Edges[0].ToSymbolId },
+            "evidence" => bad with { Evidence = bad.Evidence! with { Line = 999 } },
+            "rule" => bad with { RuleId = " " },
+            "version" => bad with { RuleVersion = "" },
+            "severity" => bad with { Severity = (RuleSeverity)999 },
+            "outcome" => bad with { Outcome = (RuleOutcome)999 },
+            "null" => null!,
+            _ => throw new ArgumentOutOfRangeException(nameof(corruption))
+        };
+        Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(
+            graph, "inside", [good, malformed]));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(101)]
+    public void InvalidPageSizesAreRejected(int size)
+    {
+        var graph = MakeGraph(1);
+        var key = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside").Bundles).Key;
+        Assert.Throws<ArgumentOutOfRangeException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+            graph, "inside", key, pageSize: size));
+    }
+
+    [Fact]
+    public void BlankOversizedAndForeignCursorsFailClosed()
+    {
+        var graph = MakeGraph(2);
+        var key = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside").Bundles).Key;
+        foreach (var cursor in new[] { "", " ", new string('x', 2049), "CALL:0000" })
+            Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+                graph, "inside", key, afterEdgeId: cursor));
+        foreach (var scope in new[] { "", " ", new string('s', 2049) })
+        {
+            Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.Plan(graph, scope));
+            Assert.Throws<ArgumentException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+                graph, scope, key));
+        }
+        Assert.Throws<ArgumentNullException>(() => AggregatedBoundaryPlanner.Plan(null!, "inside"));
+        Assert.Throws<ArgumentOutOfRangeException>(() => AggregatedBoundaryPlanner.Plan(
+            graph, "inside", maxScanEdges: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => AggregatedBoundaryPlanner.WitnessesPage(
+            graph, "inside", key, maxScanEdges: AggregatedBoundaryPlanner.MaxScanEdges + 1));
+    }
 }
