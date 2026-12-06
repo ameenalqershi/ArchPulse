@@ -379,6 +379,98 @@ public sealed class AggregatedBoundaryPlannerTests
     }
 
     [Fact]
+    public void PersistedRevisionGuardianFindingsAndBoundaryPagesPreserveSourceProvenance()
+    {
+        const string revision = "source-build-456";
+        var staticEvidence = new SourceEvidence(revision, "Billing/Calls.cs", 42, 2,
+            EvidenceKind.Static);
+        var inferredEvidence = staticEvidence with { Kind = EvidenceKind.Inferred };
+        var nodes = new List<GraphNode>
+        {
+            new("solution:Billing", GraphNodeKind.Solution, "Billing", null, staticEvidence),
+            new("project:Billing.Service", GraphNodeKind.Project, "Billing.Service",
+                "solution:Billing", staticEvidence),
+            new("project:Billing.Contracts", GraphNodeKind.Project, "Billing.Contracts",
+                "solution:Billing", staticEvidence)
+        };
+        var edges = new List<GraphEdge>();
+        for (int i = 0; i < 250; i++)
+        {
+            string caller = $"Billing.Service::M:Caller{i:D4}";
+            string callee = $"Billing.Contracts::M:Callee{i:D4}";
+            var evidence = i == 249 ? staticEvidence : inferredEvidence;
+            nodes.Add(new GraphNode(caller, GraphNodeKind.Method, caller,
+                "project:Billing.Service", evidence));
+            nodes.Add(new GraphNode(callee, GraphNodeKind.Method, callee,
+                "project:Billing.Contracts", evidence));
+            edges.Add(new GraphEdge($"call:{i:D4}", caller, callee, "Calls", evidence));
+        }
+        var snapshot = new GraphSnapshot("Billing", revision, nodes, edges, []);
+        string directory = Path.Combine(Path.GetTempPath(),
+            $"archpulse-t122-{Guid.NewGuid():N}");
+        try
+        {
+            var store = new GraphSnapshotStore(directory);
+            string storedPath = store.Save(snapshot);
+            Assert.True(File.Exists(storedPath));
+            Assert.Equal(storedPath, store.Save(snapshot));
+            Assert.Null(store.Load("Billing", "a-different-revision"));
+
+            var reloaded = Assert.IsType<GraphSnapshot>(store.Load("Billing", revision));
+            var rule = new ForbiddenDependencyRule("NO-CROSS-CALL", "v1",
+                "Billing.Service", "Billing.Contracts", "Calls", RuleSeverity.Blocker);
+            var findings = ArchitectureGuardian.Evaluate(reloaded, [rule]);
+            Assert.Equal(250, findings.Count);
+            Assert.Equal(249, findings.Count(f => f.Outcome == RuleOutcome.Unknown));
+            var violation = Assert.Single(findings,
+                f => f.Outcome == RuleOutcome.Violation);
+            Assert.Equal("call:0249", violation.EdgeId);
+            Assert.Equal(revision, violation.Evidence?.Revision);
+
+            var plan = AggregatedBoundaryPlanner.Plan(reloaded, "project:Billing.Service",
+                findings);
+            Assert.Equal("AuthorizationNotEvaluated", plan.AccessStatus);
+            Assert.Equal(revision, plan.Revision);
+            Assert.Equal(250, plan.TotalBoundaryEdges);
+            var bundle = Assert.Single(plan.Bundles);
+            Assert.Equal(1, bundle.BlockingViolationEdgeCount);
+            Assert.Equal(249, bundle.UnknownPolicyEdgeCount);
+            Assert.Equal(249, Assert.Single(bundle.EvidenceCounts,
+                x => x.Kind == EvidenceKind.Inferred).Count);
+            Assert.Equal(1, Assert.Single(bundle.EvidenceCounts,
+                x => x.Kind == EvidenceKind.Static).Count);
+            Assert.DoesNotContain("call:0249", bundle.PreviewWitnessEdgeIds);
+
+            var ids = new List<string>();
+            string? after = null;
+            do
+            {
+                var page = AggregatedBoundaryPlanner.WitnessesPage(reloaded,
+                    plan.ScopeSymbolId, bundle.Key, pageSize: 100, afterEdgeId: after);
+                Assert.Equal(plan.Revision, page.Revision);
+                Assert.Equal(250, page.TotalWitnesses);
+                Assert.Equal("AuthorizationNotEvaluated", page.AccessStatus);
+                ids.AddRange(page.Witnesses.Select(x => x.EdgeId));
+                after = page.NextAfterEdgeId;
+            } while (after is not null);
+            Assert.Equal(250, ids.Count);
+            Assert.Equal(250, ids.Distinct(StringComparer.Ordinal).Count());
+            Assert.Equal("call:0249", ids[^1]);
+
+            // A modified snapshot identity must not gain access to this source
+            // revision merely by retaining the original node/edge collections.
+            Assert.Throws<InvalidDataException>(() => AggregatedBoundaryPlanner.Plan(
+                reloaded with { Revision = "untrusted-revision" },
+                "project:Billing.Service", findings));
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+                Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void RevisionAndGroupIdentityPreventCrossScopeWitnessReuse()
     {
         var graph = MakeGraph(3);
