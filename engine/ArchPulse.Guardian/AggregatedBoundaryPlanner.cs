@@ -41,12 +41,14 @@ public static class AggregatedBoundaryPlanner
                     Findings: policy.GetValueOrDefault(w.Edge.EdgeId) ?? [])).ToArray();
                 // A receipt for another bundle, or only an unscoped finding,
                 // cannot establish even the unverified violation counts here.
-                bool groupHasFindings = withFindings.Any(x => x.Findings.Length > 0);
+                int edgesWithCallerFindings = withFindings.Count(x => x.Findings.Length > 0);
+                bool groupHasFindings = edgesWithCallerFindings > 0;
                 var evidenceCounts = Enum.GetValues<EvidenceKind>().Select(kind =>
                     new GraphEvidenceModeCount(kind, entries.Count(w => w.Edge.Evidence.Kind == kind)))
                     .ToArray();
                 return new AggregatedBoundaryEdge(
                     g.Key, entries.Length, evidenceCounts,
+                    edgesWithCallerFindings, entries.Length - edgesWithCallerFindings,
                     groupHasFindings ? "CallerSuppliedFindingsUnverified" : "NotEvaluated",
                     groupHasFindings ? withFindings.Count(x =>
                         x.Findings.Any(f => f.Outcome == RuleOutcome.Violation)) : null,
@@ -224,6 +226,7 @@ public sealed record AggregatedBoundaryKey(
 public sealed record AggregatedBoundaryEdge(
     AggregatedBoundaryKey Key, int SourceEdgeCount,
     IReadOnlyList<GraphEvidenceModeCount> EvidenceCounts,
+    int EdgesWithCallerFindingsCount, int EdgesWithoutCallerFindingsCount,
     string PolicyEvidenceStatus, int? ViolationEdgeCount, int? BlockingViolationEdgeCount,
     int? WaivedEdgeCount, int? UnknownPolicyEdgeCount,
     IReadOnlyList<string> PreviewWitnessEdgeIds, bool HasMoreWitnesses);
