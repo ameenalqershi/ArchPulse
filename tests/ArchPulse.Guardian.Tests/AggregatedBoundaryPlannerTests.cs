@@ -48,6 +48,8 @@ public sealed class AggregatedBoundaryPlannerTests
         var bundle = Assert.Single(summary.Bundles);
         Assert.Equal(new AggregatedBoundaryKey("Outbound", "Calls", "outside"), bundle.Key);
         Assert.Equal(250, bundle.SourceEdgeCount);
+        Assert.Equal(1, bundle.EdgesWithCallerFindingsCount);
+        Assert.Equal(249, bundle.EdgesWithoutCallerFindingsCount);
         Assert.Equal(250, bundle.EvidenceCounts.Single(x => x.Kind == EvidenceKind.Static).Count);
         Assert.Equal(0, bundle.EvidenceCounts.Single(x => x.Kind == EvidenceKind.Observed).Count);
         Assert.Equal(1, bundle.ViolationEdgeCount);
@@ -117,6 +119,8 @@ public sealed class AggregatedBoundaryPlannerTests
             Finding(edges[2], RuleOutcome.Waived)
         };
         var bundle = Assert.Single(AggregatedBoundaryPlanner.Plan(graph, "inside", findings).Bundles);
+        Assert.Equal(3, bundle.EdgesWithCallerFindingsCount);
+        Assert.Equal(0, bundle.EdgesWithoutCallerFindingsCount);
         Assert.Equal(1, bundle.ViolationEdgeCount);
         Assert.Equal(1, bundle.BlockingViolationEdgeCount);
         Assert.Equal(1, bundle.UnknownPolicyEdgeCount);
@@ -264,6 +268,8 @@ public sealed class AggregatedBoundaryPlannerTests
         {
             var bundle = Assert.Single(plan.Bundles);
             Assert.Equal("NotEvaluated", bundle.PolicyEvidenceStatus);
+            Assert.Equal(0, bundle.EdgesWithCallerFindingsCount);
+            Assert.Equal(2, bundle.EdgesWithoutCallerFindingsCount);
             Assert.Null(bundle.ViolationEdgeCount);
             Assert.Null(bundle.BlockingViolationEdgeCount);
             Assert.Null(bundle.WaivedEdgeCount);
@@ -468,6 +474,84 @@ public sealed class AggregatedBoundaryPlannerTests
             if (Directory.Exists(directory))
                 Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Fact]
+    public void IncompleteCallerFindingCoverageNeverCertifiesTheOtherSourceEdges()
+    {
+        var graph = MakeGraph(250);
+        var findings = new[] { Finding(graph.Edges[249]) };
+        var plan = AggregatedBoundaryPlanner.Plan(graph, "inside", findings);
+        var bundle = Assert.Single(plan.Bundles);
+
+        Assert.Equal(250, bundle.SourceEdgeCount);
+        Assert.Equal(1, bundle.EdgesWithCallerFindingsCount);
+        Assert.Equal(249, bundle.EdgesWithoutCallerFindingsCount);
+        Assert.Equal(250, bundle.EdgesWithCallerFindingsCount +
+            bundle.EdgesWithoutCallerFindingsCount);
+        Assert.Equal(1, bundle.ViolationEdgeCount);
+        Assert.Equal(1, bundle.BlockingViolationEdgeCount);
+        Assert.Equal("CallerSuppliedFindingsUnverified", bundle.PolicyEvidenceStatus);
+        Assert.Equal("AuthorizationNotEvaluated", plan.AccessStatus);
+
+        // Even a receipt for each source edge is still unverified and does
+        // not imply approved policy coverage, a user identity or authorization.
+        var completeUnverified = AggregatedBoundaryPlanner.Plan(graph, "inside",
+            graph.Edges.Select(edge => Finding(edge)).ToArray());
+        var all = Assert.Single(completeUnverified.Bundles);
+        Assert.Equal(250, all.EdgesWithCallerFindingsCount);
+        Assert.Equal(0, all.EdgesWithoutCallerFindingsCount);
+        Assert.Equal("CallerSuppliedFindingsUnverified", all.PolicyEvidenceStatus);
+        Assert.Equal("AuthorizationNotEvaluated", completeUnverified.AccessStatus);
+    }
+
+    [Fact]
+    public void ExactOneHundredThousandEdgeBudgetRetainsCountsAndOrderedSourcePages()
+    {
+        var small = MakeGraph(1);
+        var staticEvidence = small.Edges[0].Evidence;
+        var inferredEvidence = staticEvidence with { Kind = EvidenceKind.Inferred };
+        var edges = Enumerable.Range(0, AggregatedBoundaryPlanner.MaxScanEdges)
+            .Select(i => new GraphEdge($"bulk:{i:D6}", "in:0000", "out:0000", "Calls",
+                i % 2 == 0 ? staticEvidence : inferredEvidence))
+            .Reverse().ToArray();
+        var graph = small with { Edges = edges };
+        var plan = AggregatedBoundaryPlanner.Plan(graph, "inside");
+        var bundle = Assert.Single(plan.Bundles);
+
+        Assert.Equal(AggregatedBoundaryPlanner.MaxScanEdges, plan.TotalBoundaryEdges);
+        Assert.Equal(AggregatedBoundaryPlanner.MaxScanEdges, bundle.SourceEdgeCount);
+        Assert.Equal(50_000, Assert.Single(bundle.EvidenceCounts,
+            x => x.Kind == EvidenceKind.Static).Count);
+        Assert.Equal(50_000, Assert.Single(bundle.EvidenceCounts,
+            x => x.Kind == EvidenceKind.Inferred).Count);
+        Assert.Equal(0, bundle.EdgesWithCallerFindingsCount);
+        Assert.Equal(100_000, bundle.EdgesWithoutCallerFindingsCount);
+        Assert.Equal("NotEvaluated", bundle.PolicyEvidenceStatus);
+
+        var first = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside",
+            bundle.Key, pageSize: 100);
+        Assert.Equal("bulk:000000", first.Witnesses[0].EdgeId);
+        Assert.Equal("bulk:000099", first.NextAfterEdgeId);
+        Assert.True(first.HasMore);
+
+        var last = AggregatedBoundaryPlanner.WitnessesPage(graph, "inside",
+            bundle.Key, pageSize: 100, afterEdgeId: "bulk:099899");
+        Assert.Equal(100, last.Witnesses.Count);
+        Assert.Equal("bulk:099900", last.Witnesses[0].EdgeId);
+        Assert.Equal("bulk:099999", last.Witnesses[^1].EdgeId);
+        Assert.False(last.HasMore);
+        Assert.Null(last.NextAfterEdgeId);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.Plan(graph, "inside", maxScanEdges: 99_999));
+        var overflow = graph with
+        {
+            Edges = edges.Append(new GraphEdge("bulk:100000", "in:0000", "out:0000",
+                "Calls", staticEvidence)).ToArray()
+        };
+        Assert.Throws<InvalidOperationException>(() =>
+            AggregatedBoundaryPlanner.Plan(overflow, "inside"));
     }
 
     [Fact]
