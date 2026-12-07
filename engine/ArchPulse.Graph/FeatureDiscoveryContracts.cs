@@ -135,10 +135,9 @@ public sealed class FeatureDiscoveryStore
         GraphSnapshotStore.Validate(graph);
         var path = PathFor(graph.Project, graph.Revision);
         if (!File.Exists(path)) return null;
-        var info = new FileInfo(path);
-        if (info.Length is < 1 or > MaxBytes)
-            throw new InvalidDataException("Stored feature discovery has an invalid size.");
-        var report = JsonSerializer.Deserialize<FeatureDiscoveryReport>(File.ReadAllBytes(path), Options)
+        using var document = JsonDocument.Parse(ReadBounded(path));
+        RejectDuplicateProperties(document.RootElement);
+        var report = document.RootElement.Deserialize<FeatureDiscoveryReport>(Options)
             ?? throw new InvalidDataException("Stored discovery report is empty.");
         FeatureDiscoveryContract.Validate(graph, report);
         return report;
@@ -151,9 +150,44 @@ public sealed class FeatureDiscoveryStore
             Convert.ToHexStringLower(SHA256.HashData(key)) + ".feature-signals.json");
     }
 
+    private static byte[] ReadBounded(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long length = stream.Length;
+        if (length is < 1 or > MaxBytes)
+            throw new InvalidDataException("Stored feature discovery has an invalid size.");
+        var bytes = new byte[(int)length];
+        try { stream.ReadExactly(bytes); }
+        catch (EndOfStreamException)
+        {
+            throw new InvalidDataException("Stored feature discovery changed during read.");
+        }
+        if (stream.ReadByte() != -1)
+            throw new InvalidDataException("Stored feature discovery changed during read.");
+        return bytes;
+    }
+
+    private static void RejectDuplicateProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            // Web serializer resolves property names case-insensitively.
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!seen.Add(property.Name))
+                    throw new InvalidDataException("Stored feature discovery contains duplicate JSON properties.");
+                RejectDuplicateProperties(property.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (var item in element.EnumerateArray())
+                RejectDuplicateProperties(item);
+    }
+
     private static void EnsureSame(string path, byte[] bytes)
     {
-        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes))
+        if (!ReadBounded(path).AsSpan().SequenceEqual(bytes))
             throw new InvalidOperationException("Discovery report for exact graph revision is immutable.");
     }
 }
