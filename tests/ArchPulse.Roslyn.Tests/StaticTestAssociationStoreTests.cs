@@ -74,6 +74,82 @@ public sealed class StaticTestAssociationStoreTests
         Assert.Throws<JsonException>(() => f.Store.Load(f.Graph));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(256)]
+    [InlineData(2048)]
+    public void ValidatesDeclarationsInOnePassRegardlessOfAssociationCount(int count)
+    {
+        using var f = new Fixture();
+        var original = f.Report();
+        var nodes = f.Graph.Nodes.Where(n => n.SymbolId != Test).ToList();
+        var edges = new List<GraphEdge>();
+        var declarations = new List<StaticTestDeclaration>();
+        var associations = new List<StaticMethodTestAssociation>();
+        for (int i = 0; i < count; i++)
+        {
+            string id = Test + i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            nodes.Add(new(id, GraphNodeKind.Method, "Test", "project:Tests", CallSite));
+            edges.Add(new("call-" + id, id, Target, "Calls", CallSite));
+            declarations.Add(original.TestDeclarations[0] with { TestMethodSymbolId = id });
+            associations.Add(original.Associations[0] with { TestMethodSymbolId = id });
+        }
+        var tracked = new CountingList<StaticTestDeclaration>(declarations);
+        var graph = f.Graph with { Nodes = nodes, Edges = edges };
+        var report = original with { TestDeclarations = tracked, Associations = associations };
+        StaticTestAssociationStore.Validate(graph, report);
+        Assert.Equal(1, tracked.Enumerations);
+        Assert.Equal(count, tracked.ItemsRead);
+    }
+
+    [Theory]
+    [InlineData("framework")]
+    [InlineData("project")]
+    [InlineData("test-id")]
+    [InlineData("target-id")]
+    [InlineData("declaration-id")]
+    public void IndexedValidationStillRejectsMismatchedOrMissingIdentity(string mutation)
+    {
+        using var f = new Fixture();
+        var report = f.Report();
+        var link = Assert.Single(report.Associations);
+        var declaration = Assert.Single(report.TestDeclarations);
+        var changed = mutation switch
+        {
+            "framework" => report with { Associations = [link with { Framework = "NUnit" }] },
+            "project" => report with { Associations = [link with { TestProject = "Sut" }] },
+            "test-id" => report with { Associations = [link with { TestMethodSymbolId = null! }] },
+            "target-id" => report with { Associations = [link with { TargetSymbolId = null! }] },
+            "declaration-id" => report with { TestDeclarations = [declaration with { TestMethodSymbolId = null! }] },
+            _ => throw new ArgumentOutOfRangeException(nameof(mutation))
+        };
+        Assert.Throws<InvalidDataException>(() => StaticTestAssociationStore.Validate(f.Graph, changed));
+        StaticTestAssociationStore.Validate(f.Graph, report);
+    }
+
+    private sealed class CountingList<T>(IReadOnlyList<T> inner) : IReadOnlyList<T>
+    {
+        public int Enumerations { get; private set; }
+        public int ItemsRead { get; private set; }
+        public int Count => inner.Count;
+        public T this[int index]
+        {
+            get { ItemsRead++; return inner[index]; }
+        }
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            Enumerations++;
+            foreach (var item in inner)
+            {
+                ItemsRead++;
+                yield return item;
+            }
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     private sealed class Fixture : IDisposable
     {
         public string DirectoryPath { get; } = Path.Combine(Path.GetTempPath(),
