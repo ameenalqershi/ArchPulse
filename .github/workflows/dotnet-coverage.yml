@@ -31,6 +31,8 @@ jobs:
       - name: Build Release
         run: dotnet build ArchPulse.sln --no-restore -c Release
       - name: Collect coverage with the existing locked VSTest collector
+        env:
+          ARCHPULSE_ENABLE_TRUSTED_CAPTURE_TEST: '1'
         run: |
           mkdir -p "$RUNNER_TEMP/archpulse-coverage/results"
           cat > "$RUNNER_TEMP/archpulse-coverage/coverage.runsettings" <<'XML'
