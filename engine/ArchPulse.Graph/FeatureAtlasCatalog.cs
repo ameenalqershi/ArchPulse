@@ -119,6 +119,7 @@ public static partial class FeatureAtlas
 /// </summary>
 public sealed class FeatureCatalogStore
 {
+    private const int MaxCatalogBytes = 2_000_000;
     private readonly string _directory;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -135,7 +136,7 @@ public sealed class FeatureCatalogStore
 
     public static FeatureCatalog Parse(string contents)
     {
-        if (string.IsNullOrWhiteSpace(contents) || Encoding.UTF8.GetByteCount(contents) > 2_000_000)
+        if (string.IsNullOrWhiteSpace(contents) || Encoding.UTF8.GetByteCount(contents) > MaxCatalogBytes)
             throw new InvalidDataException("Feature manifest is empty or oversized.");
         return JsonSerializer.Deserialize<FeatureCatalog>(contents, JsonOptions)
             ?? throw new InvalidDataException("Feature manifest is empty.");
@@ -144,9 +145,11 @@ public sealed class FeatureCatalogStore
     public string Save(GraphSnapshot graph, FeatureCatalog catalog)
     {
         FeatureAtlas.Validate(graph, catalog);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(catalog, JsonOptions);
+        if (bytes.Length > MaxCatalogBytes)
+            throw new InvalidDataException("Serialized feature catalog exceeds size limit.");
         Directory.CreateDirectory(_directory);
         var path = PathFor(graph.Project, graph.Revision);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(catalog, JsonOptions);
         if (File.Exists(path))
         {
             EnsureSame(path, bytes);
@@ -172,10 +175,7 @@ public sealed class FeatureCatalogStore
         GraphSnapshotStore.Validate(graph);
         var path = PathFor(graph.Project, graph.Revision);
         if (!File.Exists(path)) return null;
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (file.Length > 2_000_000)
-            throw new InvalidDataException("Stored feature catalog exceeds size limit.");
-        var catalog = JsonSerializer.Deserialize<FeatureCatalog>(file, JsonOptions)
+        var catalog = JsonSerializer.Deserialize<FeatureCatalog>(ReadBounded(path), JsonOptions)
             ?? throw new InvalidDataException("Stored feature catalog is empty.");
         FeatureAtlas.Validate(graph, catalog);
         return catalog;
@@ -190,9 +190,26 @@ public sealed class FeatureCatalogStore
             Convert.ToHexStringLower(SHA256.HashData(key)) + ".features.json");
     }
 
+    private static byte[] ReadBounded(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long length = file.Length;
+        if (length is < 1 or > MaxCatalogBytes)
+            throw new InvalidDataException("Stored feature catalog has an invalid size.");
+        var bytes = new byte[(int)length];
+        try { file.ReadExactly(bytes); }
+        catch (EndOfStreamException)
+        {
+            throw new InvalidDataException("Stored feature catalog changed during read.");
+        }
+        if (file.ReadByte() != -1)
+            throw new InvalidDataException("Stored feature catalog changed during read.");
+        return bytes;
+    }
+
     private static void EnsureSame(string path, byte[] expected)
     {
-        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(expected))
+        if (!ReadBounded(path).AsSpan().SequenceEqual(expected))
             throw new InvalidOperationException(
                 "A different feature catalog already exists for this immutable revision.");
     }
