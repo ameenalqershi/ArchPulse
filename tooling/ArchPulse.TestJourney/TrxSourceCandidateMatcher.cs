@@ -32,6 +32,7 @@ public static partial class TrxSourceCandidateMatcher
 
         if (run.Schema != TrxEvidenceReader.Schema || run.Attempts is null ||
             run.Attempts.Count > MaxCandidates || run.AttemptCount != run.Attempts.Count ||
+            string.IsNullOrWhiteSpace(run.RunId) ||
             run.RevisionVerification != "CallerProvidedUnverified" ||
             run.Runner != "VSTestTRX" ||
             run.CaptureProfile != "ResultsOnly" ||
@@ -74,7 +75,8 @@ public static partial class TrxSourceCandidateMatcher
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var attempt in run.Attempts)
         {
-            if (attempt is null || !seenIds.Add(attempt.AttemptId) ||
+            if (attempt is null || string.IsNullOrWhiteSpace(attempt.AttemptId) ||
+                !seenIds.Add(attempt.AttemptId) ||
                 string.IsNullOrWhiteSpace(attempt.TestCaseId) ||
                 attempt.TraceAvailability != "UnobservableFromTrx" ||
                 attempt.SutAssociationEvidence != "NoSutAssociationEvidence" ||
@@ -103,6 +105,17 @@ public static partial class TrxSourceCandidateMatcher
                 "TrxNameEqualsRoslynDeclarationOnly", "RunnerAttemptOnly",
                 "Unobserved", false));
         }
+
+        var actualCounts = new TestResultCounts(
+            attempts.Count(a => a.RunnerOutcome == "Passed"),
+            attempts.Count(a => a.RunnerOutcome == "Failed"),
+            attempts.Count(a => a.RunnerOutcome == "Skipped"),
+            attempts.Count(a => a.RunnerOutcome == "Cancelled"),
+            attempts.Count(a => a.RunnerOutcome == "Unknown"));
+        if (run.Counts != actualCounts ||
+            run.DistinctTestIds != attempts.Select(a => a.TestCaseId)
+                .Distinct(StringComparer.Ordinal).Count())
+            throw new InvalidDataException("TRX evidence summary does not match its attempts.");
 
         return new TestCaseCandidateReport(Schema,
             graph.Project, graph.Revision,

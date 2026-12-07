@@ -170,6 +170,81 @@ public sealed class TrxSourceCandidateMatcherTests
                     [declarations.Associations[0] with { ExecutionEvidence = "Observed" }] }, run));
     }
 
+    [Theory]
+    [InlineData("blank-run")]
+    [InlineData("blank-attempt")]
+    [InlineData("null-attempt-id")]
+    [InlineData("wrong-total")]
+    [InlineData("wrong-distinct")]
+    [InlineData("wrong-passed")]
+    [InlineData("wrong-failed")]
+    [InlineData("wrong-skipped")]
+    [InlineData("wrong-cancelled")]
+    [InlineData("wrong-unknown")]
+    [InlineData("null-counts")]
+    public void RejectsInconsistentImportedEvidence(string mutation)
+    {
+        using var input = new TempTrx(Trx());
+        var (graph, declarations) = Source();
+        var valid = TrxEvidenceReader.Import(input.Path, ShaA, ShaA);
+        var attempt = Assert.Single(valid.Attempts);
+        var altered = mutation switch
+        {
+            "blank-run" => valid with { RunId = " " },
+            "blank-attempt" => valid with { Attempts = [attempt with { AttemptId = " " }] },
+            "null-attempt-id" => valid with { Attempts = [attempt with { AttemptId = null! }] },
+            "wrong-total" => valid with { AttemptCount = 2 },
+            "wrong-distinct" => valid with { DistinctTestIds = 2 },
+            "wrong-passed" => valid with { Counts = valid.Counts with { Passed = 0 } },
+            "wrong-failed" => valid with { Counts = valid.Counts with { Failed = 1 } },
+            "wrong-skipped" => valid with { Counts = valid.Counts with { Skipped = 1 } },
+            "wrong-cancelled" => valid with { Counts = valid.Counts with { Cancelled = 1 } },
+            "wrong-unknown" => valid with { Counts = valid.Counts with { Unknown = 1 } },
+            "null-counts" => valid with { Counts = null! },
+            _ => throw new ArgumentOutOfRangeException(nameof(mutation))
+        };
+        Assert.Throws<InvalidDataException>(() =>
+            TrxSourceCandidateMatcher.Reconcile(graph, declarations, altered));
+        var intact = TrxSourceCandidateMatcher.Reconcile(graph, declarations, valid);
+        Assert.Equal(1, intact.TotalAttempts);
+        Assert.Equal("NoTestToSutRuntimeProof", intact.SutOutcomeEvidence);
+    }
+
+    [Fact]
+    public void AcceptsConsistentMixedOutcomesWithoutPromotingRuntimeEvidence()
+    {
+        using var input = new TempTrx(Trx(results:
+            Result(TestIdA, ExecIdA, "Passed") +
+            Result(TestIdA, ExecIdB, "Failed") +
+            Result(TestIdB, ExecIdA, "NotExecuted") +
+            Result(TestIdB, ExecIdB, "Aborted") +
+            Result(TestIdB, ExecIdA, "Other"), twoDefinitions: true));
+        var (graph, declarations) = Source();
+        var imported = TrxEvidenceReader.Import(input.Path, ShaA, ShaA);
+        Assert.Equal(new TestResultCounts(1, 1, 1, 1, 1), imported.Counts);
+        Assert.Equal(2, imported.DistinctTestIds);
+        var report = TrxSourceCandidateMatcher.Reconcile(graph, declarations, imported);
+        Assert.Equal(5, report.TotalAttempts);
+        Assert.Equal(5, report.UniqueNameCandidateAttempts);
+        Assert.All(report.Attempts, a =>
+        {
+            Assert.False(a.PerTestCoverageProven);
+            Assert.Equal("Unobserved", a.SutExecutionEvidence);
+        });
+    }
+
+    [Fact]
+    public void AcceptsConsistentEmptyResults()
+    {
+        using var input = new TempTrx(Trx(results: ""));
+        var (graph, declarations) = Source();
+        var imported = TrxEvidenceReader.Import(input.Path, ShaA, ShaA);
+        Assert.Equal(new TestResultCounts(0, 0, 0, 0, 0), imported.Counts);
+        var report = TrxSourceCandidateMatcher.Reconcile(graph, declarations, imported);
+        Assert.Equal(0, report.TotalAttempts);
+        Assert.Empty(report.Attempts);
+    }
+
     private static (GraphSnapshot, StaticTestAssociationReport) Source(bool duplicate = false)
     {
         const string second = "Tests.Two::M:Acme.Tests.CalculatorTests.ShouldWork";
