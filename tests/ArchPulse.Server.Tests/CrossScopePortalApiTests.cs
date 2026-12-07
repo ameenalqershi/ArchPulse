@@ -123,6 +123,63 @@ public sealed class CrossScopePortalApiTests
         Assert.Equal(HttpStatusCode.MethodNotAllowed, post.StatusCode);
     }
 
+    [Theory]
+    [InlineData("architecture")]
+    [InlineData("dependency")]
+    [InlineData("feature")]
+    [InlineData("data")]
+    [InlineData("test")]
+    [InlineData("impact")]
+    public async Task LocalExpansionWireContractDoesNotFollowCrossScopeInteractions(string lens)
+    {
+        using var fixture = new Fixture();
+        var page = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            "/api/graphs/PortalDemo/r1/local-scope-expansion?scopeSymbolId=module-a&depth=8&lens=" + lens);
+        Assert.Equal("PortalDemo", page.GetProperty("project").GetString());
+        Assert.Equal("r1", page.GetProperty("revision").GetString());
+        Assert.Equal("module-a", page.GetProperty("rootSymbolId").GetString());
+        Assert.Equal(lens, page.GetProperty("lens").GetString());
+        Assert.Equal("AuthorizationNotEvaluated", page.GetProperty("accessStatus").GetString());
+        Assert.Equal("NoContinuationAvailable", page.GetProperty("continuationStatus").GetString());
+        Assert.False(page.GetProperty("partial").GetBoolean());
+        Assert.Equal(new[] { "module-a", "a1", "a2" },
+            page.GetProperty("nodes").EnumerateArray()
+                .Select(node => node.GetProperty("symbolId").GetString()));
+        var links = page.GetProperty("canonicalLinks").EnumerateArray().ToArray();
+        Assert.Equal(2, links.Length);
+        Assert.Equal(new[] { "a1", "a2" },
+            links.Select(link => link.GetProperty("childSymbolId").GetString()));
+        Assert.All(links, link =>
+        {
+            Assert.Equal("module-a", link.GetProperty("parentSymbolId").GetString());
+            var evidence = link.GetProperty("evidence");
+            Assert.Equal("r1", evidence.GetProperty("revision").GetString());
+            Assert.Equal("Static", evidence.GetProperty("kind").GetString());
+        });
+    }
+
+    [Theory]
+    [InlineData(0, 100, 200, 1, 0, false, false)]
+    [InlineData(1, 100, 200, 3, 2, false, false)]
+    [InlineData(2, 6, 1, 6, 1, false, true)]
+    [InlineData(2, 3, 200, 3, 2, true, false)]
+    [InlineData(2, 3, 1, 3, 1, true, true)]
+    public async Task LocalExpansionWireReportsIndependentTruncation(
+        int depth, int maxNodes, int maxEdges, int nodes, int links,
+        bool nodeTruncated, bool edgeTruncated)
+    {
+        using var fixture = new Fixture();
+        var page = await fixture.Client.GetFromJsonAsync<JsonElement>(
+            "/api/graphs/PortalDemo/r1/local-scope-expansion?scopeSymbolId=root" +
+            $"&depth={depth}&maxNodes={maxNodes}&maxEdges={maxEdges}");
+        Assert.Equal(nodes, page.GetProperty("nodes").GetArrayLength());
+        Assert.Equal(links, page.GetProperty("canonicalLinks").GetArrayLength());
+        Assert.Equal(nodeTruncated, page.GetProperty("nodeBudgetReached").GetBoolean());
+        Assert.Equal(edgeTruncated, page.GetProperty("edgeBudgetReached").GetBoolean());
+        Assert.Equal(nodeTruncated || edgeTruncated, page.GetProperty("partial").GetBoolean());
+        Assert.Equal("NoContinuationAvailable", page.GetProperty("continuationStatus").GetString());
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly string _directory = Path.Combine(Path.GetTempPath(),
