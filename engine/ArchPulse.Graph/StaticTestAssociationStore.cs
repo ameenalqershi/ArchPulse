@@ -96,10 +96,11 @@ public sealed class StaticTestAssociationStore
         var nodes = graph.Nodes.ToDictionary(n => n.SymbolId, StringComparer.Ordinal);
         var edges = graph.Edges.Where(e => e.Relation == "Calls" && e.Evidence.Kind == EvidenceKind.Static)
             .ToLookup(e => (e.FromSymbolId, e.ToSymbolId));
-        var discovered = new HashSet<string>(StringComparer.Ordinal);
+        var discovered = new Dictionary<string, StaticTestDeclaration>(StringComparer.Ordinal);
         foreach (var test in report.TestDeclarations)
         {
-            if (test is null || !discovered.Add(test.TestMethodSymbolId) ||
+            if (test is null || string.IsNullOrWhiteSpace(test.TestMethodSymbolId) ||
+                !discovered.TryAdd(test.TestMethodSymbolId, test) ||
                 !nodes.TryGetValue(test.TestMethodSymbolId, out var node) ||
                 node.Kind != GraphNodeKind.Method || node.Evidence != test.Evidence ||
                 !test.TestMethodSymbolId.StartsWith(test.TestProject + "::", StringComparison.Ordinal) ||
@@ -114,15 +115,15 @@ public sealed class StaticTestAssociationStore
         var associations = new HashSet<(string Test, string Target)>();
         foreach (var link in report.Associations)
         {
-            if (link is null || !discovered.Contains(link.TestMethodSymbolId) ||
+            if (link is null || string.IsNullOrWhiteSpace(link.TestMethodSymbolId) ||
+                string.IsNullOrWhiteSpace(link.TargetSymbolId) ||
+                !discovered.TryGetValue(link.TestMethodSymbolId, out var declaration) ||
                 !nodes.TryGetValue(link.TargetSymbolId, out var target) ||
                 target.Kind != GraphNodeKind.Method ||
                 !associations.Add((link.TestMethodSymbolId, link.TargetSymbolId)) ||
                 !link.TestMethodSymbolId.StartsWith(link.TestProject + "::", StringComparison.Ordinal) ||
                 link.TargetSymbolId.StartsWith(link.TestProject + "::", StringComparison.Ordinal) ||
-                !report.TestDeclarations.Any(t => t.TestMethodSymbolId == link.TestMethodSymbolId &&
-                                                   t.Framework == link.Framework &&
-                                                   t.TestProject == link.TestProject) ||
+                declaration.Framework != link.Framework || declaration.TestProject != link.TestProject ||
                 link.Relation != "DirectInvocation" || link.Verification != "StaticSourceOnly" ||
                 link.ExecutionEvidence != "Unobserved" || link.LastResult != "Unknown" ||
                 link.CallSites is null || link.CallSites.Count is < 1 or > 1000)

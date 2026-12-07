@@ -121,10 +121,9 @@ public sealed class LocalDataJourneyStore
         GraphSnapshotStore.Validate(graph);
         var path = PathFor(graph.Project, graph.Revision);
         if (!File.Exists(path)) return null;
-        var length = new FileInfo(path).Length;
-        if (length is < 1 or > MaxBytes)
-            throw new InvalidDataException("DataJourney sidecar has invalid size.");
-        var report = JsonSerializer.Deserialize<LocalDataJourneyReport>(File.ReadAllBytes(path), Options)
+        using var document = JsonDocument.Parse(ReadBounded(path));
+        RejectDuplicateProperties(document.RootElement);
+        var report = document.RootElement.Deserialize<LocalDataJourneyReport>(Options)
             ?? throw new InvalidDataException("DataJourney sidecar was empty.");
         LocalDataJourneyContract.Validate(graph, report);
         return report;
@@ -136,9 +135,43 @@ public sealed class LocalDataJourneyStore
         return Path.Combine(_directory,
             Convert.ToHexStringLower(SHA256.HashData(key)) + ".datajourney.json");
     }
+    private static byte[] ReadBounded(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long length = file.Length;
+        if (length is < 1 or > MaxBytes)
+            throw new InvalidDataException("DataJourney sidecar has invalid size.");
+        var bytes = new byte[(int)length];
+        try { file.ReadExactly(bytes); }
+        catch (EndOfStreamException)
+        {
+            throw new InvalidDataException("DataJourney sidecar changed during read.");
+        }
+        if (file.ReadByte() != -1)
+            throw new InvalidDataException("DataJourney sidecar changed during read.");
+        return bytes;
+    }
+
+    private static void RejectDuplicateProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!seen.Add(property.Name))
+                    throw new InvalidDataException("DataJourney sidecar contains duplicate JSON properties.");
+                RejectDuplicateProperties(property.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (var item in element.EnumerateArray())
+                RejectDuplicateProperties(item);
+    }
+
     private static void CompareBytes(string path, byte[] expected)
     {
-        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(expected))
+        if (!ReadBounded(path).AsSpan().SequenceEqual(expected))
             throw new InvalidOperationException("DataJourney report for the revision is immutable.");
     }
 }

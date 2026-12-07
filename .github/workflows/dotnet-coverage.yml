@@ -1,0 +1,116 @@
+name: .NET Coverage Evidence
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dotnet-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout without persisted credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install SDK and coverage tool runtime
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: |
+            10.0.x
+            8.0.x
+      - name: Restore locked solution and source fixtures
+        run: |
+          dotnet restore ArchPulse.sln --locked-mode
+          dotnet restore examples/billing-multi-project/Billing.sln --locked-mode
+          dotnet restore examples/feature-signals/FeatureSignals.sln --locked-mode
+          dotnet restore examples/datajourney-local/DataJourney.sln --locked-mode
+          dotnet restore examples/datajourney-cross-project/Journey.slnx --locked-mode
+      - name: Build Release
+        run: dotnet build ArchPulse.sln --no-restore -c Release
+      - name: Collect coverage with the existing locked VSTest collector
+        run: |
+          mkdir -p "$RUNNER_TEMP/archpulse-coverage/results"
+          cat > "$RUNNER_TEMP/archpulse-coverage/coverage.runsettings" <<'XML'
+          <RunSettings>
+            <DataCollectionRunSettings>
+              <DataCollectors>
+                <DataCollector friendlyName="Code Coverage">
+                  <Configuration>
+                    <IncludeTestAssembly>false</IncludeTestAssembly>
+                    <CodeCoverage>
+                      <ModulePaths>
+                        <Include><ModulePath>.*[/\\]ArchPulse\..*\.dll$</ModulePath></Include>
+                        <Exclude><ModulePath>.*\.Tests\.dll$</ModulePath></Exclude>
+                      </ModulePaths>
+                    </CodeCoverage>
+                  </Configuration>
+                </DataCollector>
+              </DataCollectors>
+            </DataCollectionRunSettings>
+          </RunSettings>
+          XML
+          dotnet test ArchPulse.sln --no-build -c Release --logger trx \
+            --collect "Code Coverage" \
+            --settings "$RUNNER_TEMP/archpulse-coverage/coverage.runsettings" \
+            --results-directory "$RUNNER_TEMP/archpulse-coverage/results"
+      - name: Merge coverage with pinned Microsoft CLI
+        run: |
+          dotnet tool install dotnet-coverage --tool-path "$RUNNER_TEMP/coverage-tools" --version 18.12.0
+          mapfile -d '' -t reports < <(find "$RUNNER_TEMP/archpulse-coverage/results" -type f -name '*.coverage' -print0)
+          if [ "${#reports[@]}" -lt 8 ]; then
+            echo "Expected coverage evidence from all eight test suites."
+            exit 1
+          fi
+          "$RUNNER_TEMP/coverage-tools/dotnet-coverage" merge "${reports[@]}" \
+            -f cobertura -o "$RUNNER_TEMP/archpulse-coverage/coverage.cobertura.xml"
+      - name: Summarize measured coverage and disclose missing assemblies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'archpulse-coverage/coverage.cobertura.xml'
+          [xml]$xml = Get-Content -LiteralPath $file -Raw
+          $root = $xml.coverage
+          if (-not $root -or [long]$root.'lines-valid' -le 0) { throw 'Empty coverage report' }
+          $packages = @($root.packages.package)
+          if ($packages.Count -eq 0) { throw 'No measured assemblies' }
+          $expected = @(Select-String -Path ArchPulse.sln -Pattern '^Project\("\{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC\}"\) = "(ArchPulse\.[^"]+)"' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value } |
+            Where-Object { $_ -notlike '*.Tests' })
+          $seen = @($packages | ForEach-Object { $_.name -replace '\.dll$', '' })
+          $missing = @($expected | Where-Object { $_ -notin $seen })
+          function Percent($value) {
+            return ([double]::Parse([string]$value, [Globalization.CultureInfo]::InvariantCulture) * 100).ToString('F2', [Globalization.CultureInfo]::InvariantCulture) + '%'
+          }
+          $lines = @(
+            '## .NET measured coverage (unit/in-process integration tests)'
+            "Commit: $env:GITHUB_SHA"
+            "Lines: $($root.'lines-covered') / $($root.'lines-valid') ($(Percent $root.'line-rate'))"
+            'Branch metric is reported only if the collector provides a nonzero denominator.'
+          )
+          if ([long]$root.'branches-valid' -gt 0) {
+            $lines += "Branches: $($root.'branches-covered') / $($root.'branches-valid') ($(Percent $root.'branch-rate'))"
+          } else { $lines += 'Branches: not measured by collector' }
+          $lines += '', '| Reported package | Line coverage |', '|---|---:|'
+          foreach ($package in $packages) {
+            $lines += "| $($package.name) | $(Percent $package.'line-rate') |"
+          }
+          $lines += '', 'Solution assemblies absent from report (not certified):'
+          $lines += $(if ($missing.Count) { $missing -join ', ' } else { 'None' })
+          $lines += '', 'This baseline is not total repository coverage: browser, shell-driven integration and unloaded assemblies are not certified. No arbitrary percentage gate is applied.'
+          $lines | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'archpulse-coverage/summary.md')
+          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          if (-not ($seen -contains 'ArchPulse.Guardian')) { throw 'Guardian assembly missing from coverage evidence' }
+      - name: Preserve coverage and test result evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dotnet-coverage-evidence
+          path: |
+            ${{ runner.temp }}/archpulse-coverage/coverage.cobertura.xml
+            ${{ runner.temp }}/archpulse-coverage/summary.md
+            ${{ runner.temp }}/archpulse-coverage/results/**/*.trx
+          if-no-files-found: warn
+          retention-days: 14
