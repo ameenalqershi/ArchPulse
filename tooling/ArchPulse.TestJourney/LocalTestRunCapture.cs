@@ -38,7 +38,7 @@ public static partial class LocalTestRunCapture
             testProjectRelative.Contains('\\') ||
             !testProjectRelative.StartsWith("tests/", StringComparison.Ordinal) ||
             !testProjectRelative.EndsWith(".csproj", StringComparison.Ordinal) ||
-            testProjectRelative.Split('/').Any(p => !PathSegment().IsMatch(p)) ||
+            testProjectRelative.Split('/').Any(p => p is "." or ".." || !PathSegment().IsMatch(p)) ||
             testProjectRelative.Split('/').Length < 3)
             throw new InvalidDataException("Only explicit relative tests/**/*.csproj paths are supported.");
 
