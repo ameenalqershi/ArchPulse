@@ -157,6 +157,59 @@ public sealed class FeatureAtlasTests
         Assert.Throws<InvalidDataException>(() => store.Load(graph));
     }
 
+    [Fact]
+    public void ValidButOversizedCatalogIsRejectedBeforeCreatingStore()
+    {
+        using var temp = new TempDir();
+        var directory = Path.Combine(temp.Directory, "not-created");
+        var store = new FeatureCatalogStore(directory);
+        var graph = Graph();
+        var statements = Enumerable.Repeat(new string('a', 2048), 100).ToArray();
+        var features = Enumerable.Range(0, 12)
+            .Select(i => Feature("feature-" + i) with { Scenarios = statements }).ToArray();
+        var catalog = Catalog(features: features);
+        FeatureAtlas.Validate(graph, catalog);
+        Assert.True(JsonSerializer.SerializeToUtf8Bytes(catalog).Length > 2_000_000);
+        Assert.Throws<InvalidDataException>(() => store.Save(graph, catalog));
+        Assert.False(System.IO.Directory.Exists(directory));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2000001)]
+    public void InvalidExistingCatalogLengthRejectsReadAndImmutableReplay(int length)
+    {
+        using var temp = new TempDir();
+        var store = new FeatureCatalogStore(temp.Directory);
+        var graph = Graph();
+        var catalog = Catalog();
+        var path = store.Save(graph, catalog);
+        using (var file = File.OpenWrite(path))
+            file.SetLength(length);
+        Assert.Throws<InvalidDataException>(() => store.Load(graph));
+        Assert.Throws<InvalidDataException>(() => store.Save(graph, catalog));
+        Assert.Equal(length, new FileInfo(path).Length);
+        Assert.Single(System.IO.Directory.GetFiles(temp.Directory));
+    }
+
+    [Fact]
+    public void OversizedReplacementDoesNotAlterExistingValidCatalog()
+    {
+        using var temp = new TempDir();
+        var store = new FeatureCatalogStore(temp.Directory);
+        var graph = Graph();
+        var catalog = Catalog();
+        var path = store.Save(graph, catalog);
+        var before = File.ReadAllBytes(path);
+        var statements = Enumerable.Repeat(new string('a', 2048), 100).ToArray();
+        var oversized = Catalog(features: Enumerable.Range(0, 12)
+            .Select(i => Feature("feature-" + i) with { AcceptanceContracts = statements }).ToArray());
+        Assert.Throws<InvalidDataException>(() => store.Save(graph, oversized));
+        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.Single(System.IO.Directory.GetFiles(temp.Directory));
+        Assert.Single(Assert.IsType<FeatureCatalog>(store.Load(graph)).Features);
+    }
+
     private sealed class TempDir : IDisposable
     {
         public string Directory { get; } = Path.Combine(Path.GetTempPath(),
