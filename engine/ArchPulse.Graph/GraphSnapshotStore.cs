@@ -17,6 +17,7 @@ public sealed class GraphSnapshotStore
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
+        AllowDuplicateProperties = false,
         Converters = { new JsonStringEnumConverter() }
     };
 
@@ -122,15 +123,17 @@ public sealed class GraphSnapshotStore
 
     public static void Validate(GraphSnapshot snapshot)
     {
-        if (string.IsNullOrWhiteSpace(snapshot.Project) || string.IsNullOrWhiteSpace(snapshot.Revision))
-            throw new InvalidDataException("Graph identity and revision are required.");
+        if (!IsValidIdentity(snapshot.Project) || !IsValidIdentity(snapshot.Revision))
+            throw new InvalidDataException("Graph identity and revision must be nonempty and contain no NUL characters.");
         if (snapshot.Nodes is null || snapshot.Edges is null || snapshot.Diagnostics is null)
             throw new InvalidDataException("Required graph collections are missing.");
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var node in snapshot.Nodes)
         {
-            if (string.IsNullOrWhiteSpace(node.SymbolId) || !ids.Add(node.SymbolId))
+            if (node is null || string.IsNullOrWhiteSpace(node.SymbolId) || !ids.Add(node.SymbolId))
                 throw new InvalidDataException("Duplicate or empty graph node ID.");
+            if (!Enum.IsDefined(node.Kind))
+                throw new InvalidDataException("Invalid graph node kind.");
             ValidateEvidence(node.Evidence, snapshot.Revision);
         }
         foreach (var node in snapshot.Nodes)
@@ -144,7 +147,7 @@ public sealed class GraphSnapshotStore
         var edgeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var edge in snapshot.Edges)
         {
-            if (string.IsNullOrWhiteSpace(edge.EdgeId) || !edgeIds.Add(edge.EdgeId))
+            if (edge is null || string.IsNullOrWhiteSpace(edge.EdgeId) || !edgeIds.Add(edge.EdgeId))
                 throw new InvalidDataException("Duplicate or empty graph edge ID.");
             if (!ids.Contains(edge.FromSymbolId) || !ids.Contains(edge.ToSymbolId))
                 throw new InvalidDataException($"Orphan relation: {edge.EdgeId}.");
@@ -195,10 +198,14 @@ public sealed class GraphSnapshotStore
             throw new InvalidDataException("Source location must be explicit, including an empty root.");
     }
 
+    // NUL is reserved as the separator in the existing storage key format.
+    private static bool IsValidIdentity(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && !value.Contains('\0');
+
     private string GetPath(string project, string revision)
     {
-        if (string.IsNullOrWhiteSpace(project) || string.IsNullOrWhiteSpace(revision))
-            throw new ArgumentException("Project and revision are required.");
+        if (!IsValidIdentity(project) || !IsValidIdentity(revision))
+            throw new ArgumentException("Project and revision must be nonempty and contain no NUL characters.");
         var key = Encoding.UTF8.GetBytes(project + "\0" + revision);
         string name = Convert.ToHexStringLower(SHA256.HashData(key)) + ".graph.json";
         return Path.Combine(_directory, name);
@@ -206,10 +213,24 @@ public sealed class GraphSnapshotStore
 
     private static void EnsureSameBytes(string path, byte[] expected)
     {
-        if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(expected))
-            throw new InvalidOperationException(
-                "Revision already exists with different graph content. A snapshot is immutable.");
+        using var stream = File.OpenRead(path);
+        if (stream.Length != expected.LongLength)
+            throw ImmutableConflict();
+        Span<byte> buffer = stackalloc byte[8192];
+        int offset = 0;
+        while (offset < expected.Length)
+        {
+            int read = stream.Read(buffer[..Math.Min(buffer.Length, expected.Length - offset)]);
+            if (read == 0 || !buffer[..read].SequenceEqual(expected.AsSpan(offset, read)))
+                throw ImmutableConflict();
+            offset += read;
+        }
+        if (stream.ReadByte() != -1)
+            throw ImmutableConflict();
     }
+
+    private static InvalidOperationException ImmutableConflict() => new(
+        "Revision already exists with different graph content. A snapshot is immutable.");
 }
 
 /// <summary>

@@ -1,0 +1,7 @@
+# T009/S02 graph snapshot integrity — 2026-12-09
+
+- Base main `305522e0f0944033111281602cbd35f741b6e24d`. Implementation `2655e878221dfd8ae1a057558b5c65b6aecb4ee6`; tests `07dd507d0614167bf7fa86b47e42aa7dd2bf38ce`.
+- Completed: inspect Graphify indexed main and existing snapshot tests; compare combined qualification #127 against main (no GraphSnapshotStore.cs edits); review T009/S02 scope. Reject reserved NUL in project/revision without changing valid identity filenames; reject duplicate JSON properties using native .NET 10 serializer option; reject null nodes/edges and undefined node kinds; compare existing immutable file in 8 KiB chunks rather than allocating its full contents.
+- 12 xUnit regression cases for key ambiguity, invalid records, duplicate identity/evidence fields, stable valid keys and tampered immutable replay. No dependencies or cross-module contract changes.
+- Unverified: exact new hosted CI, independent review and any coverage delta. Full graph load/serialization is still not globally memory-budgeted. No filesystem adversary isolation, authenticated snapshot, schema migration, authorization or full S02/T009 acceptance claimed. T006/T008 remain dependencies.
+- External effects: isolated branch and source/test commits, no main changes. No VPS or local test run. Next safe action: inspect exact PR CI, repair failures if present and obtain required independent review before merge.
